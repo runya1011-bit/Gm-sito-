@@ -11,11 +11,15 @@ const PRODUCTS = {
   ESISTENZA_VITA:  { name: 'ESISTENZA_VITA',  plans: { year: 'STRIPE_PRICE_ESISTENZA_VITA_YEAR' } }
 };
 const MAX_OPERATORS = 200;
+const TERMS_VERSION = '1.0', TERMS_DATE = '30 novembre 2026';
+const CLIENT_TYPES = { societa: 'Società o ente', ditta_individuale: 'Ditta individuale', libero_professionista: 'Libero professionista / studio professionale', altro: 'Altro soggetto con partita IVA' };
+const MODULE_VERSION = '1.1';
+const vatRate = (env) => { const v = Number(env.VAT_RATE); return v >= 0 && v < 100 ? v : 22; };
 function priceId(env, sku, plan) {
   const p = PRODUCTS[sku]; if (!p || !p.plans[plan]) return null;
   return env[p.plans[plan]] || null;
 }
-module.exports = { PRODUCTS, MAX_OPERATORS, priceId };
+module.exports = { PRODUCTS, MAX_OPERATORS, priceId, TERMS_VERSION, TERMS_DATE, CLIENT_TYPES, MODULE_VERSION, vatRate };
 
 };
 __defs['dates'] = function (module, exports) {
@@ -34,10 +38,24 @@ function romeParts(date) {
   const g = (t) => +f.find((x) => x.type === t).value;
   return { y: g('year'), m: g('month') - 1, d: g('day') };
 }
-// Prima data di rinnovo: annuale 1 gennaio successivo; mensile 1° del mese successivo
+// Prima data di addebito successiva all'Ordine.
+// Annuale (art. 9.7): rinnovo addebitato il 20 dicembre; gli acquisti dal 1° al 31 dicembre non si rinnovano (art. 10.2): la data coincide con la fine della licenza (1° gennaio) e la sottoscrizione viene chiusa a fine periodo.
+// Mensile ARF (art. 9.8): 1° del mese successivo.
+function isDecember(now) { return romeParts(now).m === 11; }
 function renewalAnchor(plan, now) {
   const p = romeParts(now);
-  return plan === 'year' ? romeStart(p.y + 1, 0, 1) : romeStart(p.y, p.m + 1, 1);
+  if (plan === 'year') return p.m === 11 ? romeStart(p.y + 1, 0, 1) : romeStart(p.y, 11, 20);
+  return romeStart(p.y, p.m + 1, 1);
+}
+// Fine della licenza annuale in corso (mezzanotte di Roma del 1° gennaio successivo = 31 dicembre compreso)
+function yearEnd(now) { return romeStart(romeParts(now).y + 1, 0, 1); }
+// Parametri Stripe per la disdetta. Annuale: se la disdetta arriva dal 1° al 19 dicembre il rinnovo del 20 dicembre è già dovuto, quindi si chiude un anno dopo; altrimenti a fine periodo.
+function stripeCancel(plan, now) {
+  if (plan === 'year') {
+    const p = romeParts(now);
+    return p.m === 11 && p.d < 20 ? { cancel_at: romeStart(p.y + 1, 11, 19) } : { cancel_at_period_end: 'true' };
+  }
+  return { cancel_at: cancelEffective(plan, now) };
 }
 // Data di cessazione a seguito di disdetta (secondi UNIX, mezzanotte del giorno successivo all'ultimo giorno di validità)
 function cancelEffective(plan, now) {
@@ -49,7 +67,7 @@ function cancelEffective(plan, now) {
   return romeStart(p.y, p.m + (p.d <= 15 ? 1 : 2), 1); // entro il 15 del mese
 }
 function toIso(sec) { return new Date(sec * 1000).toISOString(); }
-module.exports = { renewalAnchor, cancelEffective, romeStart, romeParts, toIso };
+module.exports = { isDecember, yearEnd, stripeCancel, renewalAnchor, cancelEffective, romeStart, romeParts, toIso };
 
 };
 __defs['tokens'] = function (module, exports) {
@@ -146,12 +164,13 @@ __defs['store'] = function (module, exports) {
 // Archivio chiave/valore. In produzione usa Netlify Blobs; nei test si inietta una Map.
 function memory() {
   const m = new Map();
-  return { get: async (k) => (m.has(k) ? JSON.parse(m.get(k)) : null), set: async (k, v) => { m.set(k, JSON.stringify(v)); }, _m: m };
+  return { get: async (k) => (m.has(k) ? JSON.parse(m.get(k)) : null), set: async (k, v) => { m.set(k, JSON.stringify(v)); }, list: async (prefix) => [...m.keys()].filter((k) => k.startsWith(prefix)), _m: m };
 }
 function blobs() {
   let s = null; // connessione creata solo al primo uso
   const st = () => (s = s || require('@netlify/blobs').getStore('gm-shop'));
-  return { get: async (k) => st().get(k, { type: 'json' }), set: async (k, v) => { await st().setJSON(k, v); } };
+  return { get: async (k) => st().get(k, { type: 'json' }), set: async (k, v) => { await st().setJSON(k, v); },
+    list: async (prefix) => { const r = await st().list({ prefix }); return (r.blobs || []).map((b) => b.key); } };
 }
 module.exports = { memory, blobs };
 
@@ -160,14 +179,73 @@ __defs['email'] = function (module, exports) {
 'use strict';
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 // Invio via Resend REST. Se manca la chiave, non invia (ritorna false) e il sito continua a funzionare.
-async function send(env, fetchImpl, { to, subject, html }) {
+async function send(env, fetchImpl, { to, subject, html, replyTo }) {
   if (!env.RESEND_API_KEY || !env.RESEND_FROM) return false;
   const res = await (fetchImpl || fetch)('https://api.resend.com/emails', { method: 'POST',
     headers: { Authorization: 'Bearer ' + env.RESEND_API_KEY, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ from: env.RESEND_FROM, to: Array.isArray(to) ? to : [to], subject, html }) });
+    body: JSON.stringify({ from: env.RESEND_FROM, to: Array.isArray(to) ? to : [to], subject, html, ...(replyTo ? { reply_to: replyTo } : {}) }) });
   return res.ok;
 }
 module.exports = { send, esc };
+
+};
+__defs['mails'] = function (module, exports) {
+'use strict';
+// Testi delle e-mail transazionali (italiano). Tutte le date in ora di Roma.
+const { esc } = __req('email');
+const { CLIENT_TYPES, MODULE_VERSION, TERMS_VERSION, TERMS_DATE } = __req('config');
+const eur = (cents, cur) => new Intl.NumberFormat('it-IT', { style: 'currency', currency: (cur || 'eur').toUpperCase(), useGrouping: 'always' }).format(cents / 100);
+const dateIt = (iso) => new Date(iso).toLocaleDateString('it-IT', { timeZone: 'Europe/Rome', day: 'numeric', month: 'long', year: 'numeric' });
+const lastDay = (iso) => dateIt(new Date(new Date(iso).getTime() - 12 * 3600 * 1000).toISOString()); // giorno prima della mezzanotte di Roma
+const wrap = (inner) => '<div style="font-family:Arial,sans-serif;font-size:15px;line-height:1.5;color:#222;max-width:640px">' + inner + '<hr style="border:0;border-top:1px solid #ddd;margin:24px 0"><p style="font-size:12px;color:#777">GM S.r.l.s. – Via Nazionale 196, 00184 Roma – P.IVA 15841801002 – PEC gmgt@legalmail.it</p></div>';
+const row = (a, b) => '<tr><td style="padding:4px 12px 4px 0;color:#555;vertical-align:top">' + a + '</td><td style="padding:4px 0">' + b + '</td></tr>';
+
+// Conferma d'Ordine (art. 2.2.d e 5.3): ricezione del pagamento, accettazione dell'Ordine, riepilogo di Moduli, Operatori, modalità e corrispettivi
+function confermaOrdine({ lic, amounts, site, whenIso, validUntilIso, nextChargeIso, noRenew }) {
+  const annual = lic.plan === 'year', c = lic.company;
+  const ops = lic.operators.map((o, i) => '<tr><td style="padding:2px 12px 2px 0">' + (i + 1) + '.</td><td style="padding:2px 12px 2px 0">' + esc(o.name) + '</td><td style="padding:2px 0">' + esc(o.cf) + '</td></tr>').join('');
+  const periodo = annual
+    ? 'Licenza annuale, valida fino al <b>31 dicembre ' + new Date(validUntilIso).getUTCFullYear() + '</b> (il corrispettivo annuale è dovuto per l\'intero anno solare, art. 9.3–9.4).'
+    : 'Licenza mensile, per mese di calendario (il mese iniziato è dovuto per intero, art. 9.8).';
+  const rinnovo = annual
+    ? (noRenew ? 'Acquisto effettuato dal 1° al 31 dicembre: la licenza scade il 31 dicembre e <b>non si rinnova automaticamente</b> (art. 10.2).'
+      : 'Rinnovo automatico: il corrispettivo annuale dell\'anno successivo sarà addebitato il <b>20 dicembre</b> sul mezzo di pagamento salvato (art. 9.7). Per non rinnovare, invia la disdetta entro il <b>30 novembre</b> (art. 10.4).')
+    : 'Addebito ricorrente: il Corrispettivo Mensile ARF è addebitato in via anticipata il primo giorno di ogni mese (prossimo addebito: <b>' + dateIt(nextChargeIso) + '</b>, art. 9.8). Disdetta ricevuta entro il giorno 15: efficace dall\'ultimo giorno del mese; dopo il 15: dall\'ultimo giorno del mese successivo (art. 10.9).';
+  return wrap('<h2 style="margin:0 0 8px">Conferma d\'Ordine</h2>' +
+    '<p>Gentile ' + esc(c.ref) + ',<br>confermiamo la <b>ricezione del pagamento</b> e l\'<b>accettazione dell\'Ordine</b> del ' + dateIt(whenIso) + '. Il Contratto è concluso ai sensi dell\'art. 5.3 delle Condizioni Generali di Licenza d\'Uso Software, versione ' + TERMS_VERSION + ' del ' + TERMS_DATE + '.</p>' +
+    '<table style="border-collapse:collapse;margin:12px 0">' +
+    row('Cliente', esc(c.name) + ' (' + esc(CLIENT_TYPES[c.type] || '') + ')') + row('C.F. / P.IVA', esc(c.cf) + ' / ' + esc(c.vat)) + row('Sede', esc(c.address)) +
+    row('Modulo Software', '<b>' + esc(lic.sku) + '</b> – versione ' + MODULE_VERSION) + row('Modalità', annual ? 'Annuale' : 'Mensile') +
+    row('Operatori Finanziari', '<b>' + lic.operators.length + '</b>') + '</table>' +
+    '<table style="border-collapse:collapse;font-size:14px;margin-bottom:12px">' + ops + '</table>' +
+    '<table style="border-collapse:collapse;margin:12px 0">' +
+    row('Corrispettivo per Operatore', eur(amounts.unit, amounts.currency) + (annual ? ' / anno' : ' / mese') + ' (IVA esclusa)') +
+    row('Imponibile (' + lic.operators.length + ' × ' + eur(amounts.unit, amounts.currency) + ')', eur(amounts.net, amounts.currency)) +
+    row('IVA ' + amounts.vatRate + '%', eur(amounts.vat, amounts.currency)) +
+    row('<b>Totale pagato</b>', '<b>' + eur(amounts.total, amounts.currency) + '</b>') + '</table>' +
+    '<p>' + periodo + '</p><p>' + rinnovo + '</p>' +
+    '<p style="background:#f4f0e6;padding:14px 16px;border-radius:6px"><b>Chiave di licenza ' + esc(lic.sku) + '</b><br><span style="font-size:18px;letter-spacing:1px;font-family:monospace">' + esc(lic.key) + '</span></p>' +
+    '<p><b>Come installare.</b> Scarica il programma dall\'area clienti: <a href="' + site + '/#/account">' + site + '/#/account</a> (accesso con link ricevuto via e-mail), installalo sui tuoi computer e inserisci la chiave di licenza. Il programma è concesso in modalità locale (On-Premise).</p>' +
+    '<p><b>Fattura.</b> Dopo il pagamento emettiamo fattura elettronica sulla base dei dati indicati nell\'Ordine' + (c.sdi || c.pec ? ' (' + (c.sdi ? 'codice destinatario ' + esc(c.sdi) : '') + (c.sdi && c.pec ? ', ' : '') + (c.pec ? 'PEC ' + esc(c.pec) : '') + ')' : '') + '. Se i dati non sono corretti, scrivici subito.</p>' +
+    '<p>Condizioni Generali (versione ' + TERMS_VERSION + '): <a href="' + site + '/#/condizioni">' + site + '/#/condizioni</a> – PDF: <a href="' + site + '/condizioni-generali-licenza-v1.0.pdf">scarica</a>. Conserva questa e-mail come Conferma d\'Ordine.</p>' +
+    '<p>Accettazioni registrate: dichiarazione di attività professionale e poteri, Dichiarazione Operatori, Condizioni Generali e informativa privacy, approvazione specifica artt. 1341-1342 c.c. (art. 23.6), autorizzazione agli addebiti ricorrenti (artt. 9.7 e 9.8).</p>');
+}
+function rinnovoPagato({ lic, amountCents, currency, site, validUntilIso }) {
+  return wrap('<h2 style="margin:0 0 8px">Rinnovo pagato</h2><p>Abbiamo ricevuto il pagamento di <b>' + eur(amountCents, currency) + '</b> (IVA inclusa) per il rinnovo della licenza <b>' + esc(lic.sku) + '</b> (' + lic.operators.length + ' Operatori Finanziari). La licenza è valida fino al <b>31 dicembre ' + new Date(validUntilIso).getUTCFullYear() + '</b>. La fattura elettronica sarà emessa secondo la normativa applicabile.</p><p>Area clienti: <a href="' + site + '/#/account">' + site + '/#/account</a></p>');
+}
+function pagamentoFallito({ lic, plan, url, site }) {
+  const body = plan === 'year'
+    ? '<p>L\'addebito del rinnovo annuale della licenza <b>' + esc(lic.sku) + '</b> non è andato a buon fine. Puoi pagare il rinnovo con il link qui sotto <b>entro il 31 dicembre</b> (art. 9.7). Se il pagamento non è effettuato entro il 31 dicembre, il rinnovo non si perfeziona e la licenza cessa il 31 dicembre, senza responsabilità del Licenziante.</p>'
+    : '<p>L\'addebito mensile della licenza <b>' + esc(lic.sku) + '</b> non è andato a buon fine. Puoi pagare con il link qui sotto. Decorsi 7 giorni di calendario da questa comunicazione senza pagamento, la licenza può essere sospesa (art. 9.9).</p>';
+  return wrap('<h2 style="margin:0 0 8px">Pagamento non riuscito</h2>' + body + (url ? '<p><a href="' + esc(url) + '" style="display:inline-block;background:#3b2a1d;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none">Paga ora</a></p>' : '') + '<p>Per aggiornare la carta: area clienti <a href="' + site + '/#/account">' + site + '/#/account</a>.</p>');
+}
+function promemoriaDisdetta({ lic, amountCents, currency, site }) {
+  return wrap('<h2 style="margin:0 0 8px">Promemoria: rinnovo automatico della licenza ' + esc(lic.sku) + '</h2><p>La licenza si rinnoverà automaticamente per l\'anno successivo, con addebito il <b>20 dicembre</b>' + (amountCents ? ' (circa ' + eur(amountCents, currency) + ' IVA esclusa per ' + lic.operators.length + ' Operatori)' : '') + '.</p><p>Se non vuoi rinnovare, la disdetta va inviata <b>entro il 30 novembre</b> dall\'area clienti (<a href="' + site + '/#/account">' + site + '/#/account</a>) oppure via e-mail o PEC (art. 10.4).</p>');
+}
+function promemoriaOperatori({ lic, amountCents, currency, site }) {
+  return wrap('<h2 style="margin:0 0 8px">Promemoria: Dichiarazione Operatori ' + esc(lic.sku) + '</h2><p>Entro il <b>15 dicembre</b> puoi confermare o aggiornare la Dichiarazione Operatori per l\'anno successivo (art. 4.6). In mancanza si intende confermata quella in vigore: oggi <b>' + lic.operators.length + ' Operatori Finanziari</b>' + (amountCents ? ', per un addebito di circa ' + eur(amountCents, currency) + ' (IVA esclusa) il <b>20 dicembre</b>' : '') + '.</p><p>Per <b>aggiungere</b> Operatori effettua un nuovo Ordine sul Sito: <a href="' + site + '/#/software">' + site + '/#/software</a>. Per <b>ridurre</b> Operatori o Moduli serviva la disdetta entro il 30 novembre (art. 10.4).</p><ul>' + lic.operators.map((o) => '<li>' + esc(o.name) + ' – ' + esc(o.cf) + '</li>').join('') + '</ul>');
+}
+module.exports = { confermaOrdine, rinnovoPagato, pagamentoFallito, promemoriaDisdetta, promemoriaOperatori, eur, dateIt, lastDay };
 
 };
 __defs['ctx'] = function (module, exports) {
@@ -205,7 +283,7 @@ module.exports = { who, ownLicence };
 __defs['catalogo'] = function (module, exports) {
 'use strict';
 const { deps, json } = __req('ctx');
-const { PRODUCTS, priceId } = __req('config');
+const { PRODUCTS, priceId, TERMS_VERSION, vatRate } = __req('config');
 // GET /api/catalogo -> prezzi unitari (per Operatore Finanziario, IVA esclusa) letti da Stripe
 exports.handler = async () => {
   const d = deps(); const out = {};
@@ -219,7 +297,7 @@ exports.handler = async () => {
         out[sku][plan] = { amount: p.unit_amount, currency: p.currency };
       }
     }
-    return json(200, { products: out, publishableKey: d.env.STRIPE_PUBLISHABLE_KEY || null, termsVersion: d.env.TERMS_VERSION || null });
+    return json(200, { products: out, publishableKey: d.env.STRIPE_PUBLISHABLE_KEY || null, termsVersion: TERMS_VERSION, vatRate: vatRate(d.env) });
   } catch (e) { return json(502, { error: 'catalogo_non_disponibile' }); }
 };
 
@@ -227,7 +305,7 @@ exports.handler = async () => {
 __defs['checkout'] = function (module, exports) {
 'use strict';
 const { deps, json, siteUrl } = __req('ctx');
-const { PRODUCTS, MAX_OPERATORS, priceId } = __req('config');
+const { PRODUCTS, MAX_OPERATORS, priceId, TERMS_VERSION, CLIENT_TYPES, vatRate } = __req('config');
 const V = __req('validate');
 const D = __req('dates');
 const clean = (s, n) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, n || 200);
@@ -238,11 +316,19 @@ exports.handler = async (event) => {
   try { b = JSON.parse(event.body || '{}'); } catch (e) { return json(400, { error: 'json' }); }
   const sku = b.sku, plan = b.plan, c = b.company || {}, ops = Array.isArray(b.operators) ? b.operators : [];
   if (!PRODUCTS[sku] || !PRODUCTS[sku].plans[plan]) return json(400, { error: 'prodotto' });
-  if (b.accept !== true) return json(400, { error: 'accettazione' });
-  const company = { name: clean(c.name), cf: clean(c.cf, 16).toUpperCase().replace(/\s/g, ''), vat: clean(c.vat, 20), address: clean(c.address, 300), pec: clean(c.pec), email: clean(c.email), ref: clean(c.ref) };
+  // Dichiarazioni obbligatorie (Allegato B, punto 4): selezioni separate, tutte necessarie (art. 5.2)
+  const a = b.accept || {};
+  if (!['poteri', 'operatori', 'condizioni', 'clausole', 'addebito'].every((k) => a[k] === true)) return json(400, { error: 'accettazione' });
+  if (b.termsVersion !== TERMS_VERSION) return json(400, { error: 'versione_condizioni' });
+  const company = { type: CLIENT_TYPES[c.type] ? c.type : '', name: clean(c.name), cf: clean(c.cf, 16).toUpperCase().replace(/\s/g, ''), vat: clean(c.vat, 11).replace(/\s/g, ''), address: clean(c.address, 300),
+    pec: clean(c.pec), sdi: clean(c.sdi, 7).toUpperCase(), email: clean(c.email), ref: clean(c.ref), role: clean(c.role, 100) };
+  if (!company.type) return json(400, { error: 'tipo_cliente' });
   if (!company.name || !company.address || !company.ref) return json(400, { error: 'dati_cliente' });
   if (!V.email(company.email)) return json(400, { error: 'email' });
   if (!V.codiceFiscale(company.cf)) return json(400, { error: 'cf_cliente' });
+  if (!V.luhn11(company.vat)) return json(400, { error: 'piva_cliente' });
+  if (company.pec && !V.email(company.pec)) return json(400, { error: 'pec' });
+  if (company.sdi && !/^[A-Z0-9]{7}$/.test(company.sdi)) return json(400, { error: 'sdi' });
   if (!ops.length || ops.length > MAX_OPERATORS) return json(400, { error: 'operatori' });
   const seen = new Set(); const operators = [];
   for (const o of ops) {
@@ -258,12 +344,13 @@ exports.handler = async (event) => {
     if (!price.recurring || price.recurring.interval !== plan) return json(500, { error: 'prezzo_non_valido' });
     const n = operators.length, now = new Date(d.now());
     const anchor = D.renewalAnchor(plan, now);
-    const tax = d.env.STRIPE_AUTOMATIC_TAX === '1';
+    const tax = d.env.STRIPE_AUTOMATIC_TAX === '1', taxRate = d.env.STRIPE_TAX_RATE_ID ? [d.env.STRIPE_TAX_RATE_ID] : undefined;
+    const net = price.unit_amount * n, rate = vatRate(d.env), vat = Math.round(net * rate / 100);
     const session = await d.stripe.post('/checkout/sessions', {
       ui_mode: d.env.STRIPE_UI_MODE || 'embedded_page', mode: 'subscription', customer_email: company.email,
       line_items: [
-        { price: id, quantity: n },
-        { price_data: { currency: price.currency, product: price.product, unit_amount: price.unit_amount * n, tax_behavior: 'exclusive' }, quantity: 1 }
+        { price: id, quantity: n, tax_rates: taxRate },
+        { price_data: { currency: price.currency, product: price.product, unit_amount: net, tax_behavior: 'exclusive' }, quantity: 1, tax_rates: taxRate }
       ],
       subscription_data: { trial_end: anchor, metadata: { sku, plan, operators: String(n), azienda: company.name.slice(0, 100) } },
       billing_address_collection: 'required', tax_id_collection: { enabled: true },
@@ -271,8 +358,10 @@ exports.handler = async (event) => {
       metadata: { sku, plan, operators: String(n) },
       return_url: siteUrl(d.env) + '/?session_id={CHECKOUT_SESSION_ID}#/grazie'
     });
-    await d.store.set('pending/' + session.id, { sku, plan, company, operators, createdAt: now.toISOString(), accepted: { at: now.toISOString(), version: b.termsVersion || null } });
-    return json(200, { clientSecret: session.client_secret, sessionId: session.id, firstPeriodEndsAt: D.toIso(anchor) });
+    const ip = ((event.headers && (event.headers['x-nf-client-connection-ip'] || event.headers['x-forwarded-for'])) || '').split(',')[0].trim();
+    await d.store.set('pending/' + session.id, { sku, plan, company, operators, createdAt: now.toISOString(), unit: price.unit_amount, net, vatRate: rate, vat, total: net + vat, currency: price.currency,
+      accepted: { at: now.toISOString(), version: TERMS_VERSION, items: a, ip, ua: String((event.headers && event.headers['user-agent']) || '').slice(0, 200) } });
+    return json(200, { clientSecret: session.client_secret, sessionId: session.id, firstPeriodEndsAt: D.toIso(anchor), net, vat, total: net + vat, vatRate: rate });
   } catch (e) { return json(502, { error: 'stripe', message: e.message }); }
 };
 
@@ -287,30 +376,69 @@ function newKey(sku) {
   const g = () => crypto.randomBytes(2).toString('hex').toUpperCase();
   return 'GM-' + sku.slice(0, 3) + '-' + g() + g() + '-' + g() + g() + '-' + g() + g();
 }
+const D = __req('dates');
+const M = __req('mails');
+const { CLIENT_TYPES } = __req('config');
+const now = (d) => new Date(d.now());
+const subOf = (o) => (typeof o.subscription === 'string' ? o.subscription : o.subscription && o.subscription.id) ||
+  (o.parent && o.parent.subscription_details && o.parent.subscription_details.subscription) || null;
 async function onCompleted(d, s) {
   if (s.mode !== 'subscription' || s.payment_status !== 'paid') return;
   const pending = await d.store.get('pending/' + s.id);
   if (!pending) return;
   const subId = typeof s.subscription === 'string' ? s.subscription : s.subscription && s.subscription.id;
   if (!subId || await d.store.get('licences/' + subId)) return; // idempotente
+  const at = now(d), annual = pending.plan === 'year', noRenew = annual && D.isDecember(at);
+  // Acquisti annuali dal 1° al 31 dicembre: nessun rinnovo (art. 10.2). Si chiude la sottoscrizione a fine periodo prima di registrare la licenza, così in caso di errore Stripe ritenta.
+  if (noRenew) await d.stripe.post('/subscriptions/' + subId, { cancel_at_period_end: 'true' });
   const email = (pending.company.email || '').toLowerCase();
+  const validUntil = annual ? D.toIso(D.yearEnd(at)) : null;
   const lic = { id: subId, sku: pending.sku, plan: pending.plan, key: newKey(pending.sku), customer: s.customer, sessionId: s.id, email,
-    company: pending.company, operators: pending.operators, accepted: pending.accepted, status: 'active', createdAt: new Date(d.now()).toISOString() };
+    company: pending.company, operators: pending.operators, accepted: pending.accepted, status: 'active', createdAt: at.toISOString(), validUntil, noRenew };
   await d.store.set('licences/' + subId, lic);
   const idx = (await d.store.get('customers/' + email)) || { subs: [] };
   if (!idx.subs.includes(subId)) idx.subs.push(subId);
   await d.store.set('customers/' + email, idx);
-  const url = siteUrl(d.env) + '/#/account';
-  await mail.send(d.env, d.fetch, { to: email, subject: 'GM – Licenza ' + lic.sku + ': pagamento ricevuto',
-    html: '<p>Grazie. Il pagamento è stato ricevuto.</p><p><strong>Programma:</strong> ' + mail.esc(lic.sku) + '<br><strong>Operatori Finanziari:</strong> ' + lic.operators.length + '<br><strong>Chiave di licenza:</strong> ' + lic.key +
-      '</p><p>Puoi scaricare il programma dall\'area clienti: <a href="' + url + '">' + url + '</a> (accesso con link inviato via email).</p>' });
+  const td = s.total_details || {};
+  const amounts = { unit: pending.unit, net: s.amount_subtotal != null ? s.amount_subtotal : pending.net, vat: td.amount_tax != null ? td.amount_tax : pending.vat,
+    total: s.amount_total != null ? s.amount_total : pending.total, vatRate: pending.vatRate, currency: pending.currency };
+  const site = siteUrl(d.env);
+  const nextCharge = annual ? null : D.toIso(D.renewalAnchor('month', at));
+  await mail.send(d.env, d.fetch, { to: email, subject: 'Conferma d\'Ordine – GM – Licenza ' + lic.sku,
+    html: M.confermaOrdine({ lic, amounts, site, whenIso: at.toISOString(), validUntilIso: validUntil, nextChargeIso: nextCharge, noRenew }) });
   if (d.env.ADMIN_EMAIL) await mail.send(d.env, d.fetch, { to: d.env.ADMIN_EMAIL, subject: 'Nuovo acquisto ' + lic.sku + ' – ' + pending.company.name,
-    html: '<p>' + mail.esc(pending.company.name) + ' (' + mail.esc(pending.company.cf) + ')<br>' + mail.esc(lic.sku) + ' / ' + lic.plan + ' / ' + lic.operators.length + ' operatori<br>Sub: ' + subId + '</p><ul>' +
+    html: '<p><b>' + mail.esc(pending.company.name) + '</b> (' + mail.esc(CLIENT_TYPES[pending.company.type] || '') + ')<br>C.F. ' + mail.esc(pending.company.cf) + ' – P.IVA ' + mail.esc(pending.company.vat) + '<br>' + mail.esc(pending.company.address) +
+      '<br>PEC: ' + mail.esc(pending.company.pec || '-') + ' – Codice destinatario: ' + mail.esc(pending.company.sdi || '-') + ' – Email: ' + mail.esc(email) + '</p><p>' + mail.esc(lic.sku) + ' / ' + lic.plan + ' / ' + lic.operators.length + ' operatori<br>Imponibile ' + M.eur(amounts.net, amounts.currency) + ' + IVA ' + M.eur(amounts.vat, amounts.currency) + ' = ' + M.eur(amounts.total, amounts.currency) + '<br>Sub: ' + subId + '<br>Chiave: ' + lic.key + '<br>Da fatturare (fattura elettronica).</p><ul>' +
       lic.operators.map((o) => '<li>' + mail.esc(o.name) + ' – ' + mail.esc(o.cf) + '</li>').join('') + '</ul>' });
 }
 async function setStatus(d, subId, status) {
   const l = await d.store.get('licences/' + subId); if (!l) return;
-  l.status = status; l.updatedAt = new Date(d.now()).toISOString(); await d.store.set('licences/' + subId, l);
+  l.status = status; l.updatedAt = now(d).toISOString(); await d.store.set('licences/' + subId, l);
+}
+// Rinnovo annuale pagato (invoice.paid con billing_reason=subscription_cycle): la licenza vale un altro anno; se era in recupero (link di pagamento) si toglie la scadenza anticipata.
+async function onInvoicePaid(d, o) {
+  const subId = subOf(o); if (!subId || o.billing_reason !== 'subscription_cycle') return;
+  const l = await d.store.get('licences/' + subId); if (!l || l.plan !== 'year') return;
+  const prev = l.validUntil ? new Date(l.validUntil) : now(d);
+  l.validUntil = D.toIso(D.romeStart(D.romeParts(new Date(prev.getTime() - 12 * 3600 * 1000)).y + 2, 0, 1));
+  if (l.dunning) { await d.stripe.post('/subscriptions/' + subId, { cancel_at: '' }); l.dunning = false; l.status = 'active'; }
+  await d.store.set('licences/' + subId, l);
+  await mail.send(d.env, d.fetch, { to: l.email, subject: 'GM – Rinnovo licenza ' + l.sku + ' pagato', html: M.rinnovoPagato({ lic: l, amountCents: o.amount_paid, currency: o.currency, site: siteUrl(d.env), validUntilIso: l.validUntil }) });
+}
+// Addebito fallito: e-mail al cliente con link di pagamento (annuale: entro il 31 dicembre, altrimenti la licenza cessa il 31 dicembre; art. 9.7) e avviso all'amministratore.
+async function onPaymentFailed(d, o) {
+  const subId = subOf(o); const l = subId && await d.store.get('licences/' + subId);
+  const flag = 'notices/failed/' + o.id;
+  if (!await d.store.get(flag)) {
+    await d.store.set(flag, { at: now(d).toISOString() });
+    if (l) {
+      if (l.plan === 'year' && o.billing_reason === 'subscription_cycle') {
+        await d.stripe.post('/subscriptions/' + subId, { cancel_at: D.yearEnd(now(d)) }); l.dunning = true; await d.store.set('licences/' + subId, l);
+      }
+      await mail.send(d.env, d.fetch, { to: l.email, subject: 'GM – Pagamento non riuscito (licenza ' + l.sku + ')', html: M.pagamentoFallito({ lic: l, plan: l.plan, url: o.hosted_invoice_url, site: siteUrl(d.env) }) });
+    }
+    if (d.env.ADMIN_EMAIL) await mail.send(d.env, d.fetch, { to: d.env.ADMIN_EMAIL, subject: 'Pagamento non riuscito', html: '<p>Fattura ' + mail.esc(o.id) + ' – cliente ' + mail.esc(o.customer_email || o.customer) + (l ? ' – ' + mail.esc(l.sku) + ' / ' + l.plan : '') + '</p>' });
+  }
 }
 exports.handler = async (event) => {
   const d = deps();
@@ -323,7 +451,8 @@ exports.handler = async (event) => {
     if (ev.type === 'checkout.session.completed') await onCompleted(d, o);
     else if (ev.type === 'customer.subscription.deleted') await setStatus(d, o.id, 'ended');
     else if (ev.type === 'customer.subscription.updated') await setStatus(d, o.id, o.status === 'canceled' ? 'ended' : o.status === 'past_due' || o.status === 'unpaid' ? 'suspended' : 'active');
-    else if (ev.type === 'invoice.payment_failed' && d.env.ADMIN_EMAIL) await mail.send(d.env, d.fetch, { to: d.env.ADMIN_EMAIL, subject: 'Pagamento non riuscito', html: '<p>Fattura ' + mail.esc(o.id) + ' – cliente ' + mail.esc(o.customer_email || o.customer) + '</p>' });
+    else if (ev.type === 'invoice.paid') await onInvoicePaid(d, o);
+    else if (ev.type === 'invoice.payment_failed') await onPaymentFailed(d, o);
     return json(200, { received: true });
   } catch (e) { return json(500, { error: 'elaborazione' }); }
 };
@@ -370,7 +499,8 @@ exports.handler = async (event) => {
     const item = sub && sub.items && sub.items.data && sub.items.data[0];
     const next = sub ? (sub.trial_end && sub.status === 'trialing' ? sub.trial_end : (item && item.current_period_end) || sub.current_period_end) : null;
     out.push({ id, sku: l.sku, plan: l.plan, key: l.key, operators: l.operators, company: l.company.name, status: sub ? sub.status : l.status,
-      nextRenewal: next ? D.toIso(next) : null, endsAt: sub && sub.cancel_at ? D.toIso(sub.cancel_at) : null,
+      nextRenewal: next && !l.noRenew && !l.cancelAt ? D.toIso(next) : null, validUntil: l.validUntil || null, noRenew: !!l.noRenew,
+      endsAt: l.cancelAt || (l.noRenew && l.validUntil) || (sub && sub.cancel_at ? D.toIso(sub.cancel_at) : null),
       cancelIfNow: D.toIso(D.cancelEffective(l.plan, new Date(d.now()))) });
   }
   return json(200, { email, licences: out });
@@ -389,7 +519,9 @@ exports.handler = async (event) => {
   if (!l) return json(404, { error: 'licenza' });
   let status = l.status;
   try { status = (await d.stripe.get('/subscriptions/' + l.id)).status; } catch (e) {}
-  if (!['active', 'trialing'].includes(status)) return json(403, { error: 'licenza_non_attiva' });
+  // Annuale: la licenza vale fino al 31 dicembre anche se la sottoscrizione Stripe è già chiusa (disdetta) o in recupero pagamento (art. 9.7, 10.1)
+  const yearOk = l.plan === 'year' && l.validUntil && d.now() < Date.parse(l.validUntil) && status !== 'incomplete_expired';
+  if (!['active', 'trialing'].includes(status) && !yearOk) return json(403, { error: 'licenza_non_attiva' });
   const path = d.env['DOWNLOAD_PATH_' + l.sku], base = d.env.SUPABASE_URL, bucket = d.env.SUPABASE_BUCKET || 'installers';
   if (!path || !base || !d.env.SUPABASE_SERVICE_KEY) return json(503, { error: 'file_non_disponibile' });
   const res = await d.fetch(base + '/storage/v1/object/sign/' + bucket + '/' + path, { method: 'POST',
@@ -416,12 +548,15 @@ exports.handler = async (event) => {
   if (!l) return json(404, { error: 'licenza' });
   try {
     if (b.action === 'resume') {
-      await d.stripe.post('/subscriptions/' + l.id, { cancel_at: '' });
+      await d.stripe.post('/subscriptions/' + l.id, { cancel_at: '', cancel_at_period_end: 'false' });
+      l.cancelAt = null; await d.store.set('licences/' + l.id, l);
       return json(200, { endsAt: null });
     }
-    const at = D.cancelEffective(l.plan, new Date(d.now()));
-    await d.stripe.post('/subscriptions/' + l.id, { cancel_at: at });
+    const nowD = new Date(d.now());
+    const at = D.cancelEffective(l.plan, nowD); // data contrattuale di cessazione (mezzanotte di Roma)
+    if (!l.noRenew) await d.stripe.post('/subscriptions/' + l.id, D.stripeCancel(l.plan, nowD));
     const iso = D.toIso(at);
+    l.cancelAt = iso; await d.store.set('licences/' + l.id, l);
     await mail.send(d.env, d.fetch, { to: email, subject: 'GM – Disdetta registrata', html: '<p>La disdetta della licenza ' + mail.esc(l.sku) + ' è stata registrata. La licenza resterà valida fino al ' + iso.slice(0, 10) + ' compreso.</p>' });
     if (d.env.ADMIN_EMAIL) await mail.send(d.env, d.fetch, { to: d.env.ADMIN_EMAIL, subject: 'Disdetta ' + l.sku + ' – ' + l.company.name, html: '<p>Sub ' + l.id + ' valida fino al ' + iso.slice(0, 10) + ' compreso (cessa ' + iso + ')</p>' });
     return json(200, { endsAt: iso });
@@ -448,11 +583,67 @@ exports.handler = async (event) => {
 };
 
 };
-const NAMES = ["catalogo","checkout","stripe-webhook","account-link","account","download","cancel","portal"];
+__defs['contatto'] = function (module, exports) {
+'use strict';
+const { deps, json } = __req('ctx');
+const mail = __req('email');
+const V = __req('validate');
+// POST /api/contatto -> inoltra la richiesta del modulo contatti all'indirizzo ADMIN_EMAIL (via Resend)
+exports.handler = async (event) => {
+  if (event.httpMethod !== 'POST') return json(405, { error: 'metodo' });
+  let b; try { b = JSON.parse(event.body || '{}'); } catch (e) { return json(400, { error: 'json' }); }
+  if (b.website) return json(200, { ok: true }); // honeypot anti-spam: finge successo
+  const nome = String(b.nome || '').trim().slice(0, 120), email = String(b.email || '').trim().slice(0, 160);
+  const area = ['Musica', 'Software', 'Altro'].includes(b.area) ? b.area : 'Altro';
+  const msg = String(b.messaggio || '').trim().slice(0, 4000);
+  if (!nome || !msg) return json(400, { error: 'campi' });
+  if (!V.email(email)) return json(400, { error: 'email' });
+  if (b.privacy !== true) return json(400, { error: 'privacy' });
+  const d = deps();
+  if (!d.env.ADMIN_EMAIL) return json(503, { error: 'non_configurato' });
+  const ok = await mail.send(d.env, d.fetch, { to: d.env.ADMIN_EMAIL, replyTo: email, subject: 'Contatti sito [' + area + '] – ' + nome,
+    html: '<p><b>Nome:</b> ' + mail.esc(nome) + '<br><b>Email:</b> ' + mail.esc(email) + '<br><b>Area:</b> ' + mail.esc(area) + '</p><p>' + mail.esc(msg).replace(/\n/g, '<br>') + '</p><p style="color:#888">Privacy accettata dal modulo del sito. Rispondi a questa email per scrivere al mittente.</p>' });
+  return ok ? json(200, { ok: true }) : json(502, { error: 'invio' });
+};
+
+};
+__defs['reminders'] = function (module, exports) {
+'use strict';
+const crypto = require('crypto');
+const { deps, json, siteUrl } = __req('ctx');
+const mail = __req('email');
+const M = __req('mails');
+const D = __req('dates');
+const cronToken = (env) => crypto.createHmac('sha256', env.AUTH_SECRET || '').update('cron').digest('hex');
+// GET /api/reminders (header x-cron) -> chiamata ogni giorno dalla funzione pianificata `cron`.
+// 15-30 novembre: promemoria disdetta (termine 30/11, art. 10.4). 1-14 dicembre: promemoria Dichiarazione Operatori (termine 15/12, art. 4.6). Un solo invio per licenza e anno.
+exports.handler = async (event) => {
+  const d = deps(); const h = event.headers || {};
+  if (!d.env.AUTH_SECRET || (h['x-cron'] || h['X-Cron']) !== cronToken(d.env)) return json(401, { error: 'accesso' });
+  const p = D.romeParts(new Date(d.now()));
+  const type = p.m === 10 && p.d >= 15 ? 'disdetta' : p.m === 11 && p.d <= 14 ? 'operatori' : null;
+  if (!type) return json(200, { sent: 0, type: null });
+  let sent = 0;
+  for (const key of await d.store.list('licences/')) {
+    const l = await d.store.get(key); if (!l || l.plan !== 'year' || l.noRenew || l.cancelAt || ['ended', 'suspended'].includes(l.status)) continue;
+    const flag = 'notices/' + p.y + '/' + type + '/' + l.id;
+    if (await d.store.get(flag)) continue;
+    let amountCents = null, currency = 'eur';
+    try { const s = await d.stripe.get('/subscriptions/' + l.id); const it = s.items.data[0]; amountCents = it.price.unit_amount * it.quantity; currency = it.price.currency; } catch (e) {}
+    const f = type === 'disdetta' ? M.promemoriaDisdetta : M.promemoriaOperatori;
+    const ok = await mail.send(d.env, d.fetch, { to: l.email, subject: type === 'disdetta' ? 'GM – Promemoria: disdetta entro il 30 novembre' : 'GM – Promemoria: Dichiarazione Operatori entro il 15 dicembre', html: f({ lic: l, amountCents, currency, site: siteUrl(d.env) }) });
+    if (ok) { await d.store.set(flag, { at: new Date(d.now()).toISOString() }); sent++; }
+  }
+  return json(200, { sent, type });
+};
+exports.cronToken = cronToken;
+
+};
+const NAMES = ["catalogo","checkout","stripe-webhook","account-link","account","download","cancel","portal","contatto","reminders"];
 exports.__req = __req;
 exports.handler = async (event, context) => {
   const src = (event.rawUrl || '') + ' ' + (event.path || '');
-  const m = /\/(catalogo|checkout|stripe-webhook|account-link|account|download|cancel|portal)(?=[/?\s]|$)/.exec(src);
+  const m = /\/(catalogo|checkout|stripe-webhook|account-link|account|download|cancel|portal|contatto|reminders)(?=[/?\s]|$)/.exec(src);
   if (!m) return { statusCode: 404, body: '{"error":"rotta"}' };
   try { require('@netlify/blobs').connectLambda(event); } catch (e) { /* senza Blobs: solo le rotte che non lo usano */ }
   return __req(m[1]).handler(event, context);
