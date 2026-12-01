@@ -12,7 +12,7 @@ const PRODUCTS = {
 };
 const MAX_OPERATORS = 200;
 const TERMS_VERSION = '1.0', TERMS_DATE = '30 novembre 2026';
-const CLIENT_TYPES = { societa: 'Società o ente', ditta_individuale: 'Ditta individuale', libero_professionista: 'Libero professionista / studio professionale', altro: 'Altro soggetto con partita IVA' };
+const CLIENT_TYPES = { societa: 'Società o ente (persona giuridica)', persona: 'Professionista o imprenditore individuale (persona fisica con partita IVA)' };
 const MODULE_VERSION = '1.1';
 const vatRate = (env) => { const v = Number(env.VAT_RATE); return v >= 0 && v < 100 ? v : 22; };
 function priceId(env, sku, plan) {
