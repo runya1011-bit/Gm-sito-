@@ -5,11 +5,11 @@
 [functions]
   node_bundler = "esbuild"
 
+[functions."cron"]
+  schedule = "0 7 * * *"
+
 [[redirects]]
   from = "/api/*"
   to = "/.netlify/functions/api"
   status = 200
   force = true
-# redeploy
-# redeploy 2
-# redeploy 3
