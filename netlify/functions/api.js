@@ -351,7 +351,7 @@ exports.handler = async (event) => {
     // Pagamento unico del primo periodo (nessuna "prova gratuita" mostrata al cliente). La carta viene salvata e, dopo il pagamento, il webhook crea la sottoscrizione per i rinnovi (esclusi gli acquisti annuali di dicembre, art. 10.2).
     const session = await d.stripe.post('/checkout/sessions', {
       ui_mode: d.env.STRIPE_UI_MODE || 'embedded_page', mode: 'payment', customer_email: company.email, customer_creation: 'always',
-      payment_method_types: ['card'],
+      allowed_payment_method_types: ['card'],
       line_items: [{ price_data: { currency: price.currency, product: price.product, unit_amount: price.unit_amount, tax_behavior: 'exclusive' }, quantity: n, tax_rates: taxRate }],
       payment_intent_data: noRenew ? undefined : { setup_future_usage: 'off_session' },
       billing_address_collection: 'required', tax_id_collection: { enabled: true },
