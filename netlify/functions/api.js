@@ -136,16 +136,16 @@ function encode(obj, prefix, out) {
 }
 function client(secretKey, fetchImpl) {
   const f = fetchImpl || fetch;
-  async function call(method, path, params) {
+  async function call(method, path, params, idem) {
     const pairs = params ? encode(params) : [];
     const body = pairs.map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v)).join('&');
     const url = 'https://api.stripe.com/v1' + path + (method === 'GET' && body ? '?' + body : '');
-    const res = await f(url, { method, headers: { Authorization: 'Bearer ' + secretKey, 'Content-Type': 'application/x-www-form-urlencoded' }, body: method === 'GET' ? undefined : body });
+    const res = await f(url, { method, headers: Object.assign({ Authorization: 'Bearer ' + secretKey, 'Content-Type': 'application/x-www-form-urlencoded' }, idem ? { 'Idempotency-Key': idem } : {}), body: method === 'GET' ? undefined : body });
     const json = await res.json();
     if (!res.ok) { const e = new Error((json.error && json.error.message) || 'Stripe error'); e.status = res.status; throw e; }
     return json;
   }
-  return { get: (p, q) => call('GET', p, q), post: (p, b) => call('POST', p, b), del: (p) => call('DELETE', p) };
+  return { get: (p, q) => call('GET', p, q), post: (p, b, idem) => call('POST', p, b, idem), del: (p) => call('DELETE', p) };
 }
 // Verifica firma webhook (header Stripe-Signature), tolleranza 5 minuti
 function verifyWebhook(rawBody, header, secret, now) {
@@ -277,7 +277,9 @@ async function ownLicence(d, email, id) {
   const l = id && await d.store.get('licences/' + id);
   return l && l.email === email ? l : null;
 }
-module.exports = { who, ownLicence };
+// Le licenze con rinnovo hanno una sottoscrizione Stripe (id sub_...); gli acquisti annuali di dicembre sono pagamenti singoli senza sottoscrizione.
+const hasSub = (l) => /^sub_/.test(l.id);
+module.exports = { who, ownLicence, hasSub };
 
 };
 __defs['catalogo'] = function (module, exports) {
@@ -343,23 +345,22 @@ exports.handler = async (event) => {
     const price = await d.stripe.get('/prices/' + id);
     if (!price.recurring || price.recurring.interval !== plan) return json(500, { error: 'prezzo_non_valido' });
     const n = operators.length, now = new Date(d.now());
-    const anchor = D.renewalAnchor(plan, now);
+    const anchor = D.renewalAnchor(plan, now), noRenew = plan === 'year' && D.isDecember(now);
     const tax = d.env.STRIPE_AUTOMATIC_TAX === '1', taxRate = d.env.STRIPE_TAX_RATE_ID ? [d.env.STRIPE_TAX_RATE_ID] : undefined;
     const net = price.unit_amount * n, rate = vatRate(d.env), vat = Math.round(net * rate / 100);
+    // Pagamento unico del primo periodo (nessuna "prova gratuita" mostrata al cliente). La carta viene salvata e, dopo il pagamento, il webhook crea la sottoscrizione per i rinnovi (esclusi gli acquisti annuali di dicembre, art. 10.2).
     const session = await d.stripe.post('/checkout/sessions', {
-      ui_mode: d.env.STRIPE_UI_MODE || 'embedded_page', mode: 'subscription', customer_email: company.email,
-      line_items: [
-        { price: id, quantity: n, tax_rates: taxRate },
-        { price_data: { currency: price.currency, product: price.product, unit_amount: net, tax_behavior: 'exclusive' }, quantity: 1, tax_rates: taxRate }
-      ],
-      subscription_data: { trial_end: anchor, metadata: { sku, plan, operators: String(n), azienda: company.name.slice(0, 100) } },
+      ui_mode: d.env.STRIPE_UI_MODE || 'embedded_page', mode: 'payment', customer_email: company.email, customer_creation: 'always',
+      payment_method_types: ['card'],
+      line_items: [{ price_data: { currency: price.currency, product: price.product, unit_amount: price.unit_amount, tax_behavior: 'exclusive' }, quantity: n, tax_rates: taxRate }],
+      payment_intent_data: noRenew ? undefined : { setup_future_usage: 'off_session' },
       billing_address_collection: 'required', tax_id_collection: { enabled: true },
       automatic_tax: tax ? { enabled: true } : undefined,
-      metadata: { sku, plan, operators: String(n) },
+      metadata: { sku, plan, operators: String(n), azienda: company.name.slice(0, 100) },
       return_url: siteUrl(d.env) + '/?session_id={CHECKOUT_SESSION_ID}#/grazie'
     });
     const ip = ((event.headers && (event.headers['x-nf-client-connection-ip'] || event.headers['x-forwarded-for'])) || '').split(',')[0].trim();
-    await d.store.set('pending/' + session.id, { sku, plan, company, operators, createdAt: now.toISOString(), unit: price.unit_amount, net, vatRate: rate, vat, total: net + vat, currency: price.currency,
+    await d.store.set('pending/' + session.id, { sku, plan, company, operators, createdAt: now.toISOString(), unit: price.unit_amount, net, vatRate: rate, vat, total: net + vat, currency: price.currency, price: id, taxRate: taxRate ? taxRate[0] : null, noRenew,
       accepted: { at: now.toISOString(), version: TERMS_VERSION, items: a, ip, ua: String((event.headers && event.headers['user-agent']) || '').slice(0, 200) } });
     return json(200, { clientSecret: session.client_secret, sessionId: session.id, firstPeriodEndsAt: D.toIso(anchor), net, vat, total: net + vat, vatRate: rate });
   } catch (e) { return json(502, { error: 'stripe', message: e.message }); }
@@ -383,21 +384,41 @@ const now = (d) => new Date(d.now());
 const subOf = (o) => (typeof o.subscription === 'string' ? o.subscription : o.subscription && o.subscription.id) ||
   (o.parent && o.parent.subscription_details && o.parent.subscription_details.subscription) || null;
 async function onCompleted(d, s) {
-  if (s.mode !== 'subscription' || s.payment_status !== 'paid') return;
+  if (!['payment', 'subscription'].includes(s.mode) || s.payment_status !== 'paid') return;
   const pending = await d.store.get('pending/' + s.id);
   if (!pending) return;
-  const subId = typeof s.subscription === 'string' ? s.subscription : s.subscription && s.subscription.id;
-  if (!subId || await d.store.get('licences/' + subId)) return; // idempotente
   const at = now(d), annual = pending.plan === 'year', noRenew = annual && D.isDecember(at);
-  // Acquisti annuali dal 1° al 31 dicembre: nessun rinnovo (art. 10.2). Si chiude la sottoscrizione a fine periodo prima di registrare la licenza, così in caso di errore Stripe ritenta.
-  if (noRenew) await d.stripe.post('/subscriptions/' + subId, { cancel_at_period_end: 'true' });
+  const pi = typeof s.payment_intent === 'string' ? s.payment_intent : s.payment_intent && s.payment_intent.id;
+  let subId = typeof s.subscription === 'string' ? s.subscription : s.subscription && s.subscription.id; // flusso precedente (sottoscrizione con prova)
+  const known = await d.store.get('bysession/' + s.id);
+  if (known) return; // idempotente
+  if (subId) {
+    // Flusso precedente: acquisti annuali di dicembre senza rinnovo (art. 10.2)
+    if (noRenew) await d.stripe.post('/subscriptions/' + subId, { cancel_at_period_end: 'true' });
+  } else if (!noRenew) {
+    // Pagamento unico già incassato: si salva la carta come predefinita e si crea la sottoscrizione che parte dal primo rinnovo (stessa chiave di idempotenza per i tentativi di Stripe).
+    if (!s.customer || !pi) throw new Error('dati_pagamento_mancanti');
+    const p = await d.stripe.get('/payment_intents/' + pi);
+    const pm = typeof p.payment_method === 'string' ? p.payment_method : p.payment_method && p.payment_method.id;
+    if (!pm) throw new Error('carta_mancante');
+    await d.stripe.post('/customers/' + s.customer, { invoice_settings: { default_payment_method: pm } });
+    const sub = await d.stripe.post('/subscriptions', {
+      customer: s.customer, items: [{ price: pending.price, quantity: pending.operators.length }], trial_end: D.renewalAnchor(pending.plan, at),
+      default_tax_rates: pending.taxRate ? [pending.taxRate] : undefined,
+      metadata: { sku: pending.sku, plan: pending.plan, operators: String(pending.operators.length), azienda: pending.company.name.slice(0, 100) }
+    }, 'gm-sub-' + s.id);
+    subId = sub.id;
+  }
+  const licId = subId || pi || s.id;
+  if (await d.store.get('licences/' + licId)) return;
   const email = (pending.company.email || '').toLowerCase();
   const validUntil = annual ? D.toIso(D.yearEnd(at)) : null;
-  const lic = { id: subId, sku: pending.sku, plan: pending.plan, key: newKey(pending.sku), customer: s.customer, sessionId: s.id, email,
+  const lic = { id: licId, sku: pending.sku, plan: pending.plan, key: newKey(pending.sku), customer: s.customer, sessionId: s.id, email,
     company: pending.company, operators: pending.operators, accepted: pending.accepted, status: 'active', createdAt: at.toISOString(), validUntil, noRenew };
-  await d.store.set('licences/' + subId, lic);
+  await d.store.set('licences/' + licId, lic);
+  await d.store.set('bysession/' + s.id, { licence: licId });
   const idx = (await d.store.get('customers/' + email)) || { subs: [] };
-  if (!idx.subs.includes(subId)) idx.subs.push(subId);
+  if (!idx.subs.includes(licId)) idx.subs.push(licId);
   await d.store.set('customers/' + email, idx);
   const td = s.total_details || {};
   const amounts = { unit: pending.unit, net: s.amount_subtotal != null ? s.amount_subtotal : pending.net, vat: td.amount_tax != null ? td.amount_tax : pending.vat,
@@ -408,7 +429,7 @@ async function onCompleted(d, s) {
     html: M.confermaOrdine({ lic, amounts, site, whenIso: at.toISOString(), validUntilIso: validUntil, nextChargeIso: nextCharge, noRenew }) });
   if (d.env.ADMIN_EMAIL) await mail.send(d.env, d.fetch, { to: d.env.ADMIN_EMAIL, subject: 'Nuovo acquisto ' + lic.sku + ' – ' + pending.company.name,
     html: '<p><b>' + mail.esc(pending.company.name) + '</b> (' + mail.esc(CLIENT_TYPES[pending.company.type] || '') + ')<br>C.F. ' + mail.esc(pending.company.cf) + ' – P.IVA ' + mail.esc(pending.company.vat) + '<br>' + mail.esc(pending.company.address) +
-      '<br>PEC: ' + mail.esc(pending.company.pec || '-') + ' – Codice destinatario: ' + mail.esc(pending.company.sdi || '-') + ' – Email: ' + mail.esc(email) + '</p><p>' + mail.esc(lic.sku) + ' / ' + lic.plan + ' / ' + lic.operators.length + ' operatori<br>Imponibile ' + M.eur(amounts.net, amounts.currency) + ' + IVA ' + M.eur(amounts.vat, amounts.currency) + ' = ' + M.eur(amounts.total, amounts.currency) + '<br>Sub: ' + subId + '<br>Chiave: ' + lic.key + '<br>Da fatturare (fattura elettronica).</p><ul>' +
+      '<br>PEC: ' + mail.esc(pending.company.pec || '-') + ' – Codice destinatario: ' + mail.esc(pending.company.sdi || '-') + ' – Email: ' + mail.esc(email) + '</p><p>' + mail.esc(lic.sku) + ' / ' + lic.plan + ' / ' + lic.operators.length + ' operatori<br>Imponibile ' + M.eur(amounts.net, amounts.currency) + ' + IVA ' + M.eur(amounts.vat, amounts.currency) + ' = ' + M.eur(amounts.total, amounts.currency) + '<br>Id: ' + licId + '<br>Chiave: ' + lic.key + '<br>Da fatturare (fattura elettronica).</p><ul>' +
       lic.operators.map((o) => '<li>' + mail.esc(o.name) + ' – ' + mail.esc(o.cf) + '</li>').join('') + '</ul>' });
 }
 async function setStatus(d, subId, status) {
@@ -485,7 +506,7 @@ exports.handler = async (event) => {
 __defs['account'] = function (module, exports) {
 'use strict';
 const { deps, json } = __req('ctx');
-const { who } = __req('auth');
+const { who, hasSub } = __req('auth');
 const D = __req('dates');
 // GET /api/account (header x-token) -> licenze del cliente
 exports.handler = async (event) => {
@@ -495,7 +516,7 @@ exports.handler = async (event) => {
   const out = [];
   for (const id of idx.subs) {
     const l = await d.store.get('licences/' + id); if (!l) continue;
-    let sub = null; try { sub = await d.stripe.get('/subscriptions/' + id); } catch (e) {}
+    let sub = null; if (hasSub(l)) { try { sub = await d.stripe.get('/subscriptions/' + id); } catch (e) {} }
     const item = sub && sub.items && sub.items.data && sub.items.data[0];
     const next = sub ? (sub.trial_end && sub.status === 'trialing' ? sub.trial_end : (item && item.current_period_end) || sub.current_period_end) : null;
     out.push({ id, sku: l.sku, plan: l.plan, key: l.key, operators: l.operators, company: l.company.name, status: sub ? sub.status : l.status,
@@ -510,7 +531,7 @@ exports.handler = async (event) => {
 __defs['download'] = function (module, exports) {
 'use strict';
 const { deps, json } = __req('ctx');
-const { who, ownLicence } = __req('auth');
+const { who, ownLicence, hasSub } = __req('auth');
 // GET /api/download?licence=sub_... (header x-token) -> URL firmato (5 min) dell'installer, solo a pagamento avvenuto (art. 8.8)
 exports.handler = async (event) => {
   const d = deps(); const email = who(event, d);
@@ -518,7 +539,7 @@ exports.handler = async (event) => {
   const l = await ownLicence(d, email, event.queryStringParameters && event.queryStringParameters.licence);
   if (!l) return json(404, { error: 'licenza' });
   let status = l.status;
-  try { status = (await d.stripe.get('/subscriptions/' + l.id)).status; } catch (e) {}
+  if (hasSub(l)) { try { status = (await d.stripe.get('/subscriptions/' + l.id)).status; } catch (e) {} }
   // Annuale: la licenza vale fino al 31 dicembre anche se la sottoscrizione Stripe è già chiusa (disdetta) o in recupero pagamento (art. 9.7, 10.1)
   const yearOk = l.plan === 'year' && l.validUntil && d.now() < Date.parse(l.validUntil) && status !== 'incomplete_expired';
   if (!['active', 'trialing'].includes(status) && !yearOk) return json(403, { error: 'licenza_non_attiva' });
@@ -535,7 +556,7 @@ exports.handler = async (event) => {
 __defs['cancel'] = function (module, exports) {
 'use strict';
 const { deps, json } = __req('ctx');
-const { who, ownLicence } = __req('auth');
+const { who, ownLicence, hasSub } = __req('auth');
 const D = __req('dates');
 const mail = __req('email');
 // POST /api/cancel {licence, action:'cancel'|'resume'} -> disdetta secondo artt. 9: annuale entro 30/11 (effetto 1/1); ARF mensile entro il 15 (effetto fine mese, altrimenti fine mese successivo)
@@ -548,13 +569,14 @@ exports.handler = async (event) => {
   if (!l) return json(404, { error: 'licenza' });
   try {
     if (b.action === 'resume') {
+      if (l.noRenew) return json(400, { error: 'nessun_rinnovo' }); // acquisto annuale di dicembre: la licenza non si rinnova (art. 10.2)
       await d.stripe.post('/subscriptions/' + l.id, { cancel_at: '', cancel_at_period_end: 'false' });
       l.cancelAt = null; await d.store.set('licences/' + l.id, l);
       return json(200, { endsAt: null });
     }
     const nowD = new Date(d.now());
     const at = D.cancelEffective(l.plan, nowD); // data contrattuale di cessazione (mezzanotte di Roma)
-    if (!l.noRenew) await d.stripe.post('/subscriptions/' + l.id, D.stripeCancel(l.plan, nowD));
+    if (!l.noRenew && hasSub(l)) await d.stripe.post('/subscriptions/' + l.id, D.stripeCancel(l.plan, nowD));
     const iso = D.toIso(at);
     l.cancelAt = iso; await d.store.set('licences/' + l.id, l);
     await mail.send(d.env, d.fetch, { to: email, subject: 'GM – Disdetta registrata', html: '<p>La disdetta della licenza ' + mail.esc(l.sku) + ' è stata registrata. La licenza resterà valida fino al ' + iso.slice(0, 10) + ' compreso.</p>' });
