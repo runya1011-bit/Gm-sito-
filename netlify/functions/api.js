@@ -214,7 +214,7 @@ function confermaOrdine({ lic, amounts, site, whenIso, validUntilIso, nextCharge
   return wrap('<h2 style="margin:0 0 8px">Conferma d\'Ordine</h2>' +
     '<p>Gentile ' + esc(c.ref) + ',<br>confermiamo la <b>ricezione del pagamento</b> e l\'<b>accettazione dell\'Ordine</b> del ' + dateIt(whenIso) + '. Il Contratto è concluso ai sensi dell\'art. 5.3 delle Condizioni Generali di Licenza d\'Uso Software, versione ' + TERMS_VERSION + ' del ' + TERMS_DATE + '.</p>' +
     '<table style="border-collapse:collapse;margin:12px 0">' +
-    row('Cliente', esc(c.name) + ' (' + esc(CLIENT_TYPES[c.type] || '') + ')') + row('C.F. / P.IVA', esc(c.cf) + ' / ' + esc(c.vat)) + row('Sede', esc(c.address)) +
+    row('Cliente', esc(c.name) + '<br><span style="color:#666">' + esc(CLIENT_TYPES[c.type] || '') + '</span>') + row('C.F. / P.IVA', esc(c.cf) + ' / ' + esc(c.vat)) + row('Sede', esc(c.address)) +
     row('Modulo Software', '<b>' + esc(lic.sku) + '</b> – versione ' + MODULE_VERSION) + row('Modalità', annual ? 'Annuale' : 'Mensile') +
     row('Operatori Finanziari', '<b>' + lic.operators.length + '</b>') + '</table>' +
     '<table style="border-collapse:collapse;font-size:14px;margin-bottom:12px">' + ops + '</table>' +
@@ -428,8 +428,8 @@ async function onCompleted(d, s) {
   await mail.send(d.env, d.fetch, { to: email, subject: 'Conferma d\'Ordine – GM – Licenza ' + lic.sku,
     html: M.confermaOrdine({ lic, amounts, site, whenIso: at.toISOString(), validUntilIso: validUntil, nextChargeIso: nextCharge, noRenew }) });
   if (d.env.ADMIN_EMAIL) await mail.send(d.env, d.fetch, { to: d.env.ADMIN_EMAIL, subject: 'Nuovo acquisto ' + lic.sku + ' – ' + pending.company.name,
-    html: '<p><b>' + mail.esc(pending.company.name) + '</b> (' + mail.esc(CLIENT_TYPES[pending.company.type] || '') + ')<br>C.F. ' + mail.esc(pending.company.cf) + ' – P.IVA ' + mail.esc(pending.company.vat) + '<br>' + mail.esc(pending.company.address) +
-      '<br>PEC: ' + mail.esc(pending.company.pec || '-') + ' – Codice destinatario: ' + mail.esc(pending.company.sdi || '-') + ' – Email: ' + mail.esc(email) + '</p><p>' + mail.esc(lic.sku) + ' / ' + lic.plan + ' / ' + lic.operators.length + ' operatori<br>Imponibile ' + M.eur(amounts.net, amounts.currency) + ' + IVA ' + M.eur(amounts.vat, amounts.currency) + ' = ' + M.eur(amounts.total, amounts.currency) + '<br>Id: ' + licId + '<br>Chiave: ' + lic.key + '<br>Da fatturare (fattura elettronica).</p><ul>' +
+    html: '<p><b>' + mail.esc(pending.company.name) + '</b><br>' + mail.esc(CLIENT_TYPES[pending.company.type] || '') + '<br>C.F. ' + mail.esc(pending.company.cf) + ' – P.IVA ' + mail.esc(pending.company.vat) + '<br>' + mail.esc(pending.company.address) +
+      '<br>PEC: ' + mail.esc(pending.company.pec || 'non indicata') + '<br>Codice destinatario: ' + mail.esc(pending.company.sdi || 'non indicato') + '<br>Email: ' + mail.esc(email) + '</p><p>' + mail.esc(lic.sku) + ' – licenza ' + (lic.plan === 'year' ? 'annuale' : 'mensile') + (noRenew ? ' (acquisto di dicembre: scade il 31 dicembre, nessun rinnovo)' : '') + ' – ' + lic.operators.length + ' operatori<br>Imponibile ' + M.eur(amounts.net, amounts.currency) + ' + IVA ' + M.eur(amounts.vat, amounts.currency) + ' = ' + M.eur(amounts.total, amounts.currency) + '<br>Id: ' + licId + '<br>Chiave: ' + lic.key + '<br>Da fatturare (fattura elettronica).</p><ul>' +
       lic.operators.map((o) => '<li>' + mail.esc(o.name) + ' – ' + mail.esc(o.cf) + '</li>').join('') + '</ul>' });
 }
 async function setStatus(d, subId, status) {
